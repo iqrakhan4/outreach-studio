@@ -1,0 +1,28 @@
+# Your personal data - never commit these
+settings.json
+contacts_store.json
+sent_log.json
+sent_log.backup.json
+sent_log*.csv
+followup_drafts.json
+email_previews/
+demo_data/
+*.pdf
+.env
+
+# Python / tooling
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

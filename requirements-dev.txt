@@ -1,0 +1,4 @@
+# The app itself needs nothing beyond Python 3.10+ (standard library + tkinter).
+# These are only for development:
+pytest>=8
+ruff>=0.5

@@ -1,0 +1,23 @@
+OUTREACH STUDIO
+
+START
+  First time only: double-click setup.bat. Then always use start.bat.
+
+FROM A JOB TO SENT EMAILS
+  Jobs tab: "New" jobs were read and fit (your cities, full time, at most 1 year asked, your skills).
+  "Needs a look" are real postings that do not say the experience. Open the job, apply, mark applied.
+  Find people and write the emails yourself, then paste the Contact(...) code in Add contacts.
+
+REMINDERS
+  When someone wrote back and you answered, the app tells you when to check in (Today tab and a small pop-up).
+  It reads their words: "on leave till 5th Jan", "will update by Friday", "next week". Otherwise 4 working days.
+  Inbox > Waiting on them lists them. Remind me in... sets your own date. No more reminders stops it.
+
+LINKEDIN
+  New person: open the chat or profile on LinkedIn, Ctrl+A, Ctrl+C, then LinkedIn tab > Paste from LinkedIn > Save person.
+  Download a fresh copy now and then: LinkedIn > Settings > Data privacy > Get a copy of your data (Connections, Messages, Invitations).
+  Then LinkedIn tab > Import LinkedIn data file. It finds out who accepted, who replied and who is owed a follow-up.
+
+FILES YOU CAN EDIT
+  excluded_people.txt                 people never to suggest again
+  career_portal_monitor/config.json   66 career portals and the job filters

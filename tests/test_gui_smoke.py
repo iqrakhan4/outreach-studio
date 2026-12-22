@@ -31,6 +31,9 @@ class FakeMailbox:
     def find_original(self, to, subject, day):
         return ("<found-%s@mail.gmail.com>" % to, subject or "Found subject", "exact")
 
+    def reply_since(self, *a, **k):
+        return None
+
 
 @pytest.fixture()
 def window(tmp_path, monkeypatch):
@@ -52,6 +55,18 @@ def window(tmp_path, monkeypatch):
     w.start_task = lambda target, *args: target(*args)  # run background work inline
     yield w
     w.destroy()
+
+
+def _wait(w, seconds=8):
+    """Sending runs in the background: let it finish."""
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        w.update()
+        time.sleep(0.02)
+        if not w.running:
+            w.update()
+            return
 
 
 class FakeSMTP:
@@ -133,6 +148,7 @@ def test_send_attaches_resume_logs_and_never_sends_twice(window, smtp, tmp_path)
     w.show_contact()
     w.toggle_approve_first()
     w.send_approved_first()
+    _wait(w)
     assert len(smtp.sent) == 1
     assert any(p.get_content_type() == "application/pdf" for p in smtp.sent[0].walk())
     entry = json.loads((tmp_path / "sent_log.json").read_text())["sent_emails"]["ann@alpha.com"]
@@ -140,6 +156,7 @@ def test_send_attaches_resume_logs_and_never_sends_twice(window, smtp, tmp_path)
     # duplicate protection: approving the same address again must not send again
     w.store.get("ann@alpha.com").approved = True
     w.send_approved_first()
+    _wait(w)
     assert len(smtp.sent) == 1
 
 
@@ -170,6 +187,7 @@ def test_followup_is_a_threaded_reply_with_signature(window, smtp):
     w.show_follow()
     w.toggle_approve_follow()
     w.send_approved_follow()
+    _wait(w)
     assert len(smtp.sent) == 1
     m = smtp.sent[0]
     assert m["In-Reply-To"] == "<orig@mail.gmail.com>" and m["Subject"] == "Re: Hello A"

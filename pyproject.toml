@@ -1,20 +1,22 @@
 [project]
 name = "outreach-studio"
-version = "1.0.0"
-description = "Review-first Gmail outreach desktop app with in-thread follow-ups, reply tracking and bounce detection."
+version = "3.0.0"
+description = "Review-first Gmail outreach desktop app: in-thread follow-ups, a live inbox with check-in reminders, LinkedIn tracking and a job board reader."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["requests>=2.32", "beautifulsoup4>=4.12", "keyring>=24.0"]
 
 [project.scripts]
 outreach-studio = "outreach_studio:main"
 
 [tool.setuptools]
-py-modules = ["outreach_studio"]
+py-modules = ["outreach_studio", "studio_tabs", "mail_engine", "people", "smart_dates", "vault"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# test_engine.py and test_gui.py set up their own data folder, so they run as scripts (see CI)
+addopts = "--ignore=tests/test_engine.py --ignore=tests/test_gui.py"
 
 [tool.ruff]
 line-length = 120
@@ -23,3 +25,6 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "W"]
 ignore = ["E501", "E401", "E701", "E702", "E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]  # the tests set up a throw-away data folder before importing the app

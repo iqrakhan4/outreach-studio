@@ -1,53 +1,48 @@
 # Workflow guide
 
-This is the end-to-end process Outreach Studio was designed around. Each step can be replaced by your own tools.
+This is the end-to-end process Outreach Studio is built around. Each step can be replaced by your own tools.
 
 ## 1. Find the right people
 
-Ask an AI assistant (or search LinkedIn yourself) for people who actually handle hiring for the role: recruiters, talent acquisition partners, or the hiring manager's team. Keep each person's name, role, company and LinkedIn link.
+Look for people who actually handle hiring for the role: recruiters, talent acquisition partners, or the hiring manager's team. Keep each person's name, role, company and LinkedIn link. Aim for a **few good people per company**, not dozens.
 
-Tip: aim for a **few good people per company**, not dozens. Quality beats volume.
+The **Jobs** tab helps you pick where to look: it reads company career pages, opens each new job and keeps only those whose description fits your filters (city, full time, years asked, skills, posted in the last 30 days). Edit the filters and the list of portals in `career_portal_monitor/config.json` or in *Jobs > Portals*.
 
-## 2. Turn LinkedIn profiles into email addresses
+## 2. Work email addresses
 
-A profile link is not an email address. Use an email-finding service. With an AI assistant that has connectors for tools such as Hunter, Apify or Firecrawl, give it the names and profile links and ask for:
-
-- the work email
-- whether the tool **verified** it
-- the person's **current** employer (people change jobs; an old address will bounce)
-
-Rules worth keeping:
+A profile link is not an email address. Rules worth keeping:
 
 - Never guess an address from a pattern such as `first.last@company.com`.
 - Treat "accept-all" and "unverified" results as uncertain.
+- Check the person's **current** employer; an old address will bounce.
 - Note where each address came from in `address_note`.
 
 ## 3. Draft one email per person
 
-Give your assistant the list and ask for a Python `CONTACTS` list. [`prompts.md`](prompts.md) has a prompt you can copy. Good drafts:
+Write a Python `CONTACTS` list, or ask an assistant for one ([`prompts.md`](prompts.md) has a prompt). Good drafts are 4 to 6 short sentences, name the specific role and company, say one concrete thing you can bring, and do **not** ask a stranger for a referral.
 
-- are 4 to 6 short sentences
-- name the specific role and company
-- say one concrete thing you can bring
-- do **not** attach a resume in the first message if you are writing to a stranger (you can still switch it on per email)
-- do **not** say "please refer me" to someone you have never spoken to
+## 4. Paste, review, approve, send
 
-## 4. Paste into the app
+*Add contacts* → paste → **Parse** → check the result (new / already sent / on your exclude list) → **Add to Outbox**. In the *Outbox*, read every email, edit it and click **Approve**. Send the approved ones; the app keeps to your daily limit and pauses between messages. Sending runs in the background.
 
-Open **Add contacts**, paste the list, click **Parse**, check the result (new / already sent / duplicate), then click **Add to Outbox**.
+## 5. Let the inbox work
 
-## 5. Review and approve
+The app watches Gmail every few minutes (read-only) and sorts each answer. The *Today* tab and the *Inbox* tab show what needs you. Follow-ups are drafted after the waiting period and sent as replies in the original thread. Anyone who answered or bounced is skipped. If someone's auto-reply says they are out of office, the next follow-up waits until they are back.
 
-In the **Outbox**, read every email. Edit anything that does not sound like you. Click **Approve** only on emails you are happy to send. Nothing leaves the app without this.
+## 6. Answer, then let the app remember to check in
 
-## 6. Send
+Answer from the *Inbox*; ready replies cover the common cases. Once you have answered, the conversation moves to **Waiting on them**, and the app picks a day to check in:
 
-Send the approved emails. The app respects your daily limit and waits a random time between messages. Stop at any point; the rest stays in the Outbox.
+- "On leave till 5th Jan" → the second working day after they are back
+- "I'll update you by Friday", "next week", "by January beginning" → that day
+- anything else → 4 working days later
 
-## 7. Follow up in the thread
+On the day it shows in *Today* with a small pop-up, and the reply box opens with a check-in message. **Remind me in...** sets your own date, **No more reminders** stops it. A new message from them starts it again. After three check-ins without an answer it stops by itself. Conversations that end in a "no", a wrong address or "apply on the portal" get no reminder.
 
-Open **Follow-ups** and click **Sync threads**, then **Check replies & bounces**. After the waiting period (default 3 working days) the app marks people as *due* and drafts a short follow-up. Follow-ups are sent as replies in the original Gmail thread. Anyone who has replied or bounced is skipped. Default maximum: 2 follow-ups per person.
+## 7. LinkedIn alongside email
 
-## 8. Handle replies and bounces
+On LinkedIn, open the conversation or profile, press **Ctrl+A**, **Ctrl+C**, then **Paste from LinkedIn** in the *LinkedIn* tab. The name, title, company, the role and job ID from your note, and who wrote last are read for you, and the next step is set (send connection note, first message, follow-up, or check in after their leave). Now and then, import LinkedIn's own data export (*Settings > Data privacy > Get a copy of your data*) to catch accepted invites and replies. If someone on the LinkedIn list answers by email, they move to *On hold* there, so you only answer them in the Inbox.
 
-Use **Check replies & bounces** in the Follow-ups tab to pull status from Gmail. For anyone who has written back, use **Reply in thread** in the Sent log to answer in the same conversation. For bounces, find a corrected address (re-check their current employer first) and add them again.
+## 8. Referrals
+
+The *Referrals* tab gathers everyone who offered, or could give, a referral, from email and LinkedIn, so you can see who you know at a company before you apply.

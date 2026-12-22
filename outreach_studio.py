@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 """
-Outreach Studio - review-first Gmail outreach with in-thread follow-ups and replies.
+Outreach Studio - review-first Gmail outreach with in-thread follow-ups.
 Pure Python (standard library + tkinter). Run:  python3 outreach_studio.py
 
 * Outbox      - review / edit / approve / send first emails (HTML preview, resume attached)
 * Follow-ups  - replies INSIDE the original Gmail thread (In-Reply-To / References),
                 due dates, max follow-ups, reply + bounce detection through IMAP
 * Add contacts- paste Contact(...) code, JSON, or CSV straight into the app
-* Sent log    - merges sent_log.json (+ legacy sent_log.csv), sync threads, export,
-                and "Reply in thread" to answer people who have already replied
+* Sent log    - merges sent_log.json (+ legacy sent_log.csv), sync threads, export
+* Today, Inbox, Jobs, LinkedIn, Referrals - see studio_tabs.py
 
 Gmail setup: 2-Step Verification ON, create an App Password.
   Windows PowerShell:  $env:GMAIL_APP_PASSWORD = "xxxx xxxx xxxx xxxx"
   macOS/Linux:         export GMAIL_APP_PASSWORD="xxxx xxxx xxxx xxxx"
-(or just type it when the app asks; it is kept in memory only, never written to disk).
+(or type it when the app asks; you can let the app remember it in the PC's credential store).
 """
 
 from __future__ import annotations
 
-import ast, csv, difflib, html, imaplib, json, os, queue, random, re, smtplib, ssl
+import ast, collections, csv, difflib, html, imaplib, json, os, queue, random, re, smtplib, ssl
 import threading, time, webbrowser
 from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timedelta, timezone
@@ -33,6 +33,11 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+import vault
+from mail_engine import message_text, strip_quoted
+from people import DM_FU1, DM_FU2, DM_RECRUITER, company_from_email
+from studio_tabs import SmartTabs
+
 APP_NAME = "Outreach Studio"
 APP_DIR = Path(os.environ.get("OUTREACH_DIR") or Path(__file__).resolve().parent)
 CONTACTS_FILE = APP_DIR / "contacts_store.json"
@@ -45,11 +50,10 @@ try:
     from zoneinfo import ZoneInfo
 
     IST = ZoneInfo("Asia/Kolkata")
-except Exception:  # Windows without tzdata (pip install tzdata)
+except Exception:  # Windows without tzdata
     IST = timezone(timedelta(hours=5, minutes=30))
 
 # ----------------------------------------------------------------------------- settings
-PLACEHOLDER_EMAIL = "you@gmail.com"
 FU1 = (
     "Hi {first},\n\nI am following up on my earlier email{subject_clause} in case it got buried. "
     "{update_line}I remain very interested and would be glad to share anything that helps your review. "
@@ -60,6 +64,7 @@ FU2 = (
     "If there is anything more I can share, I am happy to do so. If not, thank you for your time, "
     "and I wish you and the team all the best."
 )
+PLACEHOLDER_EMAIL = "you@gmail.com"
 DEFAULT_SETTINGS: dict[str, Any] = {
     "sender_name": "Your Name",
     "sender_email": PLACEHOLDER_EMAIL,
@@ -78,6 +83,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "allow_unthreaded_fallback": False,
     "followup_template_1": FU1,
     "followup_template_2": FU2,
+    "poll_seconds": 30,
+    "job_check_hours": 24,
+    "weekly_invites": 100,
+    "li_template_first": DM_RECRUITER,
+    "li_template_fu1": DM_FU1,
+    "li_template_fu2": DM_FU2,
 }
 
 
@@ -407,7 +418,7 @@ class Store:
 
 
 class SentLog:
-    """sent_log.json (schema 2) + legacy sent_log.csv (email,name,company,sent_at)."""
+    """sent_log.json (schema 2, kept compatible with the old script) + legacy sent_log.csv."""
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -475,14 +486,16 @@ class SentLog:
     def load(self) -> None:
         with self.lock:
             self.entries, self.imported_from = {}, []
-            p = APP_DIR / "sent_log.json"
-            if p.exists():
-                n = self._merge(read_json(p, {}))
-                self.imported_from.append(f"sent_log.json ({n})")
-            p = APP_DIR / "sent_log.csv"
-            if p.exists():
-                n = self._merge_csv(p)
-                self.imported_from.append(f"sent_log.csv (+{n} new)")
+            for name in ("sent_log.json", "sent_log_1.json"):
+                p = APP_DIR / name
+                if p.exists():
+                    n = self._merge(read_json(p, {}))
+                    self.imported_from.append(f"{name} ({n})")
+            for name in ("sent_log.csv", "sent_log_1.csv"):
+                p = APP_DIR / name
+                if p.exists():
+                    n = self._merge_csv(p)
+                    self.imported_from.append(f"{name} (+{n} new)")
 
     def save(self) -> None:
         with self.lock:
@@ -580,6 +593,19 @@ class SentLog:
             self.save()
 
 
+def render_followup(S: dict, e: dict, stage: int, update: str = "") -> str:
+    tpl = S["followup_template_1"] if stage <= 1 else S["followup_template_2"]
+    upd = update.strip()
+    subj = e.get("thread_subject") or e.get("subject") or ""
+    return tpl.format(
+        first=first_name(e.get("name", "")),
+        subject=subj or "my earlier email",
+        subject_clause=f' ("{subj}")' if subj else "",
+        company=e.get("company") or domain_of(e["email"]),
+        update_line=(upd + " ") if upd else "",
+    )
+
+
 # ----------------------------------------------------------------------------- follow-up logic
 def followup_state(e: dict, S: dict, on: date | None = None) -> tuple[str, int, int]:
     """-> (state, workdays_waiting, stage_to_send). states: due, waiting, replied, bounced, done"""
@@ -595,23 +621,12 @@ def followup_state(e: dict, S: dict, on: date | None = None) -> tuple[str, int, 
         return "bounced", wd, n + 1
     if e.get("replied"):
         return "replied", wd, n + 1
-    if n >= int(S["max_followups"]):
+    if e.get("stop_reason") or n >= int(S["max_followups"]):
         return "done", wd, n + 1
+    if (e.get("back_on") or "") > on.isoformat():  # out of office: wait until they are back
+        return "waiting", wd, n + 1
     need = int(S["followup_wait_workdays"] if n == 0 else S["followup_gap_workdays"])
     return ("due" if last and wd >= need else "waiting"), wd, n + 1
-
-
-def render_followup(S: dict, e: dict, stage: int, update: str = "") -> str:
-    tpl = S["followup_template_1"] if stage <= 1 else S["followup_template_2"]
-    upd = update.strip()
-    subj = e.get("thread_subject") or e.get("subject") or ""
-    return tpl.format(
-        first=first_name(e.get("name", "")),
-        subject=subj or "my earlier email",
-        subject_clause=f' ("{subj}")' if subj else "",
-        company=e.get("company") or domain_of(e["email"]),
-        update_line=(upd + " ") if upd else "",
-    )
 
 
 # ----------------------------------------------------------------------------- IMAP (thread lookup, replies, bounces)
@@ -744,79 +759,150 @@ class Mailbox:
         thread_subject: str | None = None,
     ) -> dict | None:
         self._select("INBOX")
+        wanted = (from_email or "").strip().lower()
+        domain = domain_of(wanted)
+        public_domains = {
+            "gmail.com",
+            "googlemail.com",
+            "yahoo.com",
+            "yahoo.in",
+            "outlook.com",
+            "hotmail.com",
+            "icloud.com",
+            "rediffmail.com",
+            "proton.me",
+            "protonmail.com",
+        }
+        since_s = imap_date(since - timedelta(days=1))  # 1 day of timezone slack
+        ids = self._search("FROM", f'"{wanted}"', "SINCE", since_s)
+        if domain and domain not in public_domains:
+            # same-company fallback: a colleague (or another address) may have replied
+            for i in self._search("FROM", f'"@{domain}"', "SINCE", since_s):
+                if i not in ids:
+                    ids.append(i)
         hs = self._headers(
-            self._search("FROM", f'"{from_email}"', "SINCE", imap_date(since)),
+            ids,
             "SUBJECT DATE AUTO-SUBMITTED FROM REPLY-TO TO CC MESSAGE-ID "
             "IN-REPLY-TO REFERENCES",
         )
+
+        def addresses(h, name: str) -> list[str]:
+            header = h.get(name)
+            return [
+                a.addr_spec for a in getattr(header, "addresses", ()) if a.addr_spec
+            ]
+
+        root_id = str(thread_message_id or "").strip()
+        target = norm_subject(thread_subject or "")
         for h in reversed(hs):
-            subj, auto = (
-                str(h.get("Subject", "")).lower(),
-                str(h.get("Auto-Submitted", "no")).strip().lower(),
-            )
+            subj = str(h.get("Subject", ""))
+            auto = str(h.get("Auto-Submitted", "no")).strip().lower()
             if auto not in ("", "no") or re.search(
-                r"automatic reply|auto[- ]?reply|out of office|autoresponse", subj
+                r"automatic reply|auto[- ]?reply|out of office|autoresponse",
+                subj.lower(),
             ):
                 continue
-            message_id = str(h.get("Message-ID", "")).strip()
+            from_addrs = addresses(h, "From")
+            is_exact = wanted in {a.lower() for a in from_addrs}
             references = " ".join(
-                str(h.get(name, "")).strip()
-                for name in ("In-Reply-To", "References")
-                if h.get(name)
+                str(h.get(n, "")).strip()
+                for n in ("In-Reply-To", "References")
+                if h.get(n)
             )
-            referenced_ids = set(re.findall(r"<[^>]+>", references))
-            root_id = str(thread_message_id or "").strip()
-            if (
-                root_id
-                and referenced_ids
-                and root_id not in referenced_ids
-                and norm_subject(str(h.get("Subject", "")))
-                != norm_subject(thread_subject or "")
-            ):
+            related = bool(
+                (root_id and root_id in references)
+                or (
+                    target
+                    and (norm_subject(subj) == target or target in norm_subject(subj))
+                )
+            )
+            # exact sender after we emailed = a reply; other same-domain senders
+            # only count if they clearly belong to this thread
+            if not is_exact and not related:
                 continue
-
-            def addresses(name: str) -> list[str]:
-                header = h.get(name)
-                return [
-                    address.addr_spec
-                    for address in getattr(header, "addresses", ())
-                    if address.addr_spec
-                ]
-
             return {
                 "date": str(h.get("Date", "")),
-                "subject": str(h.get("Subject", "")),
-                "message_id": message_id,
+                "subject": subj,
+                "message_id": str(h.get("Message-ID", "")).strip(),
                 "in_reply_to": str(h.get("In-Reply-To", "")).strip(),
                 "references": str(h.get("References", "")).strip(),
-                "from": addresses("From"),
-                "reply_to": addresses("Reply-To"),
-                "to": addresses("To"),
-                "cc": addresses("Cc"),
+                "from": from_addrs,
+                "reply_to": addresses(h, "Reply-To"),
+                "to": addresses(h, "To"),
+                "cc": addresses(h, "Cc"),
             }
         return None
 
-    def bounced(self, since: date, candidates: set[str]) -> set[str]:
-        self._select("INBOX")
-        ids: list[bytes] = []
-        for who in ("mailer-daemon", "postmaster"):
-            ids += self._search("FROM", who, "SINCE", imap_date(since))
-        keep = []
-        for i, h in zip(ids, self._headers(ids, "SUBJECT")):
-            if re.search(
-                r"delivery status|undeliver|failure|returned|not delivered",
-                str(h.get("Subject", "")),
-                re.I,
-            ):
-                keep.append(i)
-        found: set[str] = set()
-        for i in keep:
-            typ, data = self.m.fetch(i.decode(), "(BODY.PEEK[TEXT]<0.30000>)")
+    def all_mail_folder(self) -> str:
+        typ, data = self.m.list()
+        for line in data or []:
+            s = line.decode(errors="ignore") if isinstance(line, bytes) else str(line)
+            if "\\All" in s:
+                mm = re.search(r'"([^"]+)"\s*$', s) or re.search(r"(\S+)\s*$", s)
+                if mm:
+                    return mm.group(1)
+        return "[Gmail]/All Mail"
+
+    def fetch_thread(
+        self, address: str, thread_message_id: str | None = None, limit: int = 150
+    ) -> list[dict]:
+        """Every message in the Gmail thread(s) that involve `address`, oldest first."""
+        self._select(self.all_mail_folder())
+        address = address.strip().lower()
+        ids = self._search("OR", "FROM", f'"{address}"', "TO", f'"{address}"')
+        if thread_message_id:
+            ids += self._search("HEADER", "Message-ID", f'"{thread_message_id}"')
+        thread_ids: list[str] = []
+        for i in range(0, len(ids), 40):
+            chunk = b",".join(ids[i : i + 40]).decode()
+            typ, data = self.m.fetch(chunk, "(X-GM-THRID)")
             for part in data or []:
-                if isinstance(part, tuple):
-                    text = part[1].decode("utf-8", "ignore").lower()
-                    found |= {c for c in candidates if c in text}
-        return found
+                raw = part[0] if isinstance(part, tuple) else part
+                if isinstance(raw, bytes):
+                    for t in re.findall(rb"X-GM-THRID\s+(\d+)", raw):
+                        if t.decode() not in thread_ids:
+                            thread_ids.append(t.decode())
+        found: dict[str, dict] = {}
+        me = self.email.lower()
+        for tid in thread_ids:
+            for mid in self._search("X-GM-THRID", tid):
+                if len(found) >= limit:
+                    break
+                typ, data = self.m.fetch(mid.decode(), "(BODY.PEEK[])")
+                for part in data or []:
+                    if not isinstance(part, tuple):
+                        continue
+                    msg = BytesParser(policy=policy.default).parsebytes(part[1])
+                    key = str(msg.get("Message-ID", "")).strip() or mid.decode()
+                    try:
+                        dt = parsedate_to_datetime(str(msg.get("Date")))
+                        dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                    except Exception:
+                        dt = None
+                    senders = [
+                        a.addr_spec.lower()
+                        for a in getattr(msg.get("From"), "addresses", ())
+                    ]
+                    try:
+                        files = [
+                            p.get_filename() or "file" for p in msg.iter_attachments()
+                        ]
+                    except Exception:
+                        files = []
+                    found[key] = {
+                        "from": str(msg.get("From", "")),
+                        "to": str(msg.get("To", "")),
+                        "cc": str(msg.get("Cc", "")),
+                        "subject": str(msg.get("Subject", "")),
+                        "date": dt,
+                        "mine": me in senders,
+                        "attachments": files,
+                        "body": message_text(msg),
+                    }
+        return sorted(
+            found.values(),
+            key=lambda m: m["date"].timestamp() if m["date"] else 0,
+        )
 
 
 # ----------------------------------------------------------------------------- message building
@@ -972,10 +1058,10 @@ EXAMPLE = """Contact(
     greeting="Hi Jane,",
     paragraphs=[
         "I recently applied for the Data Analyst role at Example Co and wanted to reach out directly.",
-        "I am a Computer Science graduate with six months of analytics internship experience, using Python, SQL and Power BI.",
+        "I am a Computer Engineering graduate with six months of BFSI analytics experience at HyperVerge, using Python, SQL and Power BI.",
         "I have attached my resume and would be grateful if you could direct my application to the right team.",
     ],
-    address_note="Email verified with Hunter.",
+    address_note="Email from the company website.",
 ),
 """
 
@@ -1036,15 +1122,28 @@ class ScrollFrame(ttk.Frame):
 HELP_TEXT = """## What this app does
 Outreach Studio sends your job-application emails after YOU review each one, and sends follow-ups and replies inside the original Gmail conversation. Nothing is sent until you approve or confirm it.
 
-## First run
-Open the Settings tab and enter your name, Gmail address, phone, LinkedIn URL and resume path, then click Save settings. Create a Gmail App Password (Google Account > Security > 2-Step Verification > App passwords).
+## Daily routine
+1. Today tab: work down the list. Double-click a row to open it.
+2. Inbox tab: answer people. New mail appears by itself; no button needed.
+3. LinkedIn tab: Copy text + open profile, paste it on LinkedIn, then click I sent it, next person.
+4. Jobs tab: open the jobs marked new and apply. Add contacts you find yourself in Add contacts or LinkedIn > Paste from LinkedIn.
+5. Outbox and Follow-ups tabs: review, approve, send. You can keep working while emails go out.
 
-## Daily routine (5 steps)
-1. Add contacts tab: paste today's Contact(...) code, click Parse, then Add. They appear in the Outbox.
-2. Outbox tab: click a person, read and edit the email, click Approve. (Or select many rows and use the batch buttons.)
-3. Click Send approved. Emails go out one at a time with a short random pause.
-4. Follow-ups tab (every few days): click 1. Sync threads, then 2. Check replies & bounces. People who replied are excluded from follow-ups; use Sent Log to reply to them.
-5. Review the DUE rows, approve the follow-ups you want, click Send approved follow-ups.
+## Inbox tab
+Every reply is sorted: call, referral offer, wants resume, shared your profile, no opening, auto-reply, bounce. Auto-replies do not stop follow-ups. Not a real reply corrects a wrong one. Gmail is opened read-only, so nothing there is marked as read.
+Check-in reminders: when someone wrote back and you answered, the app works out when to check in. It reads their words: 'on leave till 5th Jan' means a reminder after they are back; 'I will update you by Friday' or 'next week' sets that day; otherwise 4 working days. It shows in Today and pops up a small notice. Waiting on them lists all of these. Remind me in... sets your own date, No more reminders stops it. A new message from them starts it again. After 3 days of your messages without an answer it stops by itself.
+Out-of-office replies to follow-ups hold the next follow-up until the person is back.
+
+## Jobs tab
+Reads the company career pages in Portals once a day while the app is open, then opens every new job and reads its description. New: Mumbai or Pune, full time, posted in the last 30 days, asks for at most 1 year (or 0-2 years / freshers), and uses at least two of your skills. Needs a look: a real posting that does not say the experience or has almost no description. Everything else (senior roles, internships, company service pages, old posts) is left out. Green rows are companies where you already know somebody.
+
+## LinkedIn tab
+Paste from LinkedIn: open the chat or profile, Ctrl+A, Ctrl+C, then this button. Name, title, company, role and job ID from your note, and who wrote last are read for you, and the next step is set.
+If someone on this list answers by email, they are moved to On hold here, so you only answer them in the Inbox.
+Tracks each person: invite, accepted, first message, two follow-ups, closed. The app never logs in to LinkedIn or clicks anything there. Accepted invites and new messages are noticed from LinkedIn's emails to your Gmail. Import LinkedIn data file fills in companies, links and who replied.
+
+## Referrals tab
+Everyone who offered, shared your profile, asked for your resume or replied, across email and LinkedIn, strongest first.
 
 ## Outbox tab
 Left side: the list. Right side: the email editor.
@@ -1063,12 +1162,12 @@ Shows sent emails that are eligible for follow-ups. People who replied are exclu
 - Days = working days since your last email to that person. F/U = follow-ups sent / maximum.
 - Thread: exact / fuzzy / by date = the original email was found in Gmail; "-" = not looked up yet; missing = not found.
 - 1. Sync threads: finds each original email in your Gmail Sent folder so the follow-up lands in the same conversation.
-- 2. Check replies & bounces: reads your inbox and marks people who replied or whose address bounced.
+- Replies and bounces are picked up automatically. Right before a follow-up goes out, the app looks once more and cancels it if they answered.
 - Select all due, Approve selected (due), Unapprove selected, Send selected now, Send approved follow-ups.
 Right side: the draft follow-up. "Update" is an optional true sentence (for example, a new project you finished) inserted into the draft; click Regenerate to apply it. They replied (stop follow-ups) marks the person as replied.
 
 ## Add contacts tab
-Paste Contact(...) code, a JSON list, or CSV (header: name,email,subject,greeting,body). Nothing you paste is ever executed. Parse shows each person as: new, exists (unsent), already sent, or duplicate in paste. Add puts the new ones in the Outbox. "Update existing unsent contacts" overwrites unsent ones with the pasted version.
+Paste Contact(...) code, a JSON list, or CSV (header: name,email,subject,greeting,body). Nothing you paste is ever executed. Parse shows each person as: new, exists (unsent), already sent, emailed before (same person, other address), on your exclude list, or duplicate in paste. Add puts the new ones in the Outbox. "Update existing unsent contacts" overwrites unsent ones with the pasted version.
 
 ## Sent log tab
 Every email ever sent (from sent_log.json and the older sent_log.csv). Filter, search, sort, Export CSV, Import log file. Select a replied contact and choose Reply in thread. The composer pre-fills the latest reply's subject, To, and Cc; review/edit them, then confirm the recipient list before sending. Mark replied / Clear replied / Mark bounced. "Remove from log" makes an address sendable again; use it rarely.
@@ -1081,7 +1180,7 @@ Your name, Gmail, phone, LinkedIn, resume path, daily limit, delay between email
 - An address already in the sent log can never be emailed twice as a first email.
 - Messages with leftover [brackets] or {placeholders} cannot be approved.
 - You are warned if the text mentions an attachment but Attach resume is off.
-- The daily limit counts first emails, follow-ups and thread replies together.
+- The daily limit counts first emails and follow-ups together.
 - A follow-up is never sent as a new email unless you switch that on in Settings.
 
 ## If something goes wrong
@@ -1091,27 +1190,32 @@ Your name, Gmail, phone, LinkedIn, resume path, daily limit, delay between email
 """
 
 
-class App(tk.Tk):
+class App(SmartTabs, tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{APP_NAME} - review-first outreach")
-        self.geometry("1280x800")
-        self.minsize(1100, 640)
+        self.geometry("1360x830")
+        self.minsize(1180, 660)
         self.S = self._load_settings()
         self.store, self.sent = Store(), SentLog()
         self.drafts: dict = read_json(DRAFTS_FILE, {})
-        self.password: str | None = (
-            os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip() or None
-        )
+        self.password: str | None = vault.get("gmail")
         self.msgq: queue.Queue = queue.Queue()
-        self.worker: threading.Thread | None = None
+        self.workers: dict[str, threading.Thread] = {}
         self.stop_flag = threading.Event()
+        self.queues = {"send": collections.deque(), "reply": collections.deque()}
+        self.queue_lock = threading.Lock()
+        self.running: set[str] = set()  # send lanes that are working right now
+        self.pending: set[tuple[str, str]] = set()  # (kind, email) queued or being sent
+        self.panes: list[tuple[str, Any, float]] = []
+        self.init_smart()
         self.parsed: list[dict] = []
         self.sig_labels: list[ttk.Label] = []
         self._style()
         self._header()
         self._activity()
         self._tabs()
+        self.first_run()
         self.refresh_all()
         self.log_line(
             f"Loaded {len(self.sent.entries)} sent emails ({', '.join(self.sent.imported_from) or 'no log found'}) "
@@ -1120,6 +1224,9 @@ class App(tk.Tk):
         )
         self.after(150, self._poll)
         self.after(400, self._set_panes)
+        self.after(700, self.start_watcher)
+        self.after(5000, self.auto_jobs)
+        self.after(20000, self.ping_due)
         self.nb.bind(
             "<<NotebookTabChanged>>", lambda e: self.after(120, self._set_panes)
         )
@@ -1127,7 +1234,7 @@ class App(tk.Tk):
     def _set_panes(self, *_: Any) -> None:
         """Give each split view a sensible width the first time its tab is shown (hidden tabs report width 1)."""
         done = getattr(self, "_panes_done", set())
-        for key, pan, frac in (("o", self.o_pan, 0.40), ("f", self.f_pan, 0.50)):
+        for key, pan, frac in [("o", self.o_pan, 0.40), ("f", self.f_pan, 0.50)] + self.panes:
             w = pan.winfo_width()
             if key not in done and w > 400:
                 try:
@@ -1137,10 +1244,138 @@ class App(tk.Tk):
                     pass
         self._panes_done = done
 
+        # ================================================================== THREAD VIEWER
+
+    def view_thread(self, tree: ttk.Treeview) -> None:
+        ids = self.sel_ids(tree)
+        if len(ids) != 1 or ids[0] not in self.sent.entries:
+            messagebox.showinfo("Select one", "Select exactly one contact first.")
+            return
+        em = ids[0]
+        e = self.sent.entries[em]
+        saved = self.cache.conversation(em)
+        if saved:  # instant: already on this PC
+            self.show_thread_window(
+                em,
+                e.get("name", em),
+                [
+                    {
+                        "from": f"{m['from_name']} <{m['from_addr']}>",
+                        "to": ", ".join(m["headers"]["to"]),
+                        "cc": ", ".join(m["headers"]["cc"]),
+                        "subject": m["subject"],
+                        "date": datetime.fromtimestamp(m["ts"], IST),
+                        "mine": m["mine"],
+                        "attachments": m["headers"].get("attachments") or [],
+                        "body": m["body"],
+                    }
+                    for m in saved
+                ],
+            )
+            return
+        self.start_task(
+            self._fetch_thread, em, e.get("name", em), e.get("thread_message_id")
+        )
+
+    def _fetch_thread(self, em: str, name: str, tid: str | None) -> None:
+        self.post("busy", f"Loading thread with {name}...")
+        try:
+            with Mailbox(self.S["sender_email"], self.password) as mb:
+                msgs = mb.fetch_thread(em, tid)
+            self.post("thread", em, name, msgs)
+            self.post(
+                "done",
+                f"Loaded {len(msgs)} message(s) for {name}.",
+                "ok" if msgs else "warn",
+            )
+        except Exception as exc:
+            self.post("done", f"Thread load failed: {exc} (is IMAP enabled?)", "bad")
+
+    def show_thread_window(self, em: str, name: str, msgs: list[dict]) -> None:
+        win = tk.Toplevel(self)
+        win.title(f"Thread with {name} <{em}>")
+        win.geometry("880x720")
+        win.minsize(600, 400)
+        top = ttk.Frame(win, padding=(10, 8))
+        top.pack(fill="x")
+        hide = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            top, text="Hide quoted text", variable=hide, command=lambda: render()
+        ).pack(side="left")
+        ttk.Label(top, text=f"{len(msgs)} message(s)").pack(side="left", padx=14)
+        body_frame = ttk.Frame(win, padding=(10, 0, 10, 10))
+        body_frame.pack(fill="both", expand=True)
+        t = self.text_widget(body_frame, 30)
+        t.pack(fill="both", expand=True)
+        t.tag_configure(
+            "me", background="#E0E7FF", font=self.fb, spacing1=14, lmargin1=4
+        )
+        t.tag_configure(
+            "them", background="#DCFCE7", font=self.fb, spacing1=14, lmargin1=4
+        )
+        t.tag_configure("meta", foreground=P["muted"], font=self.fs, lmargin1=4)
+        t.tag_configure("body", spacing1=6, spacing3=6, lmargin1=4, lmargin2=4)
+
+        def stamp(m: dict) -> str:
+            return (
+                m["date"].astimezone(IST).strftime("%d %b %Y, %H:%M IST")
+                if m["date"]
+                else "unknown date"
+            )
+
+        def render() -> None:
+            t.config(state="normal")
+            t.delete("1.0", "end")
+            if not msgs:
+                t.insert("end", "No messages found for this address in Gmail All Mail.")
+            for m in msgs:
+                who = "YOU" if m["mine"] else "THEM"
+                t.insert(
+                    "end",
+                    f" {who}   {m['from']}   |   {stamp(m)}\n",
+                    "me" if m["mine"] else "them",
+                )
+                meta = (
+                    f"To: {m['to']}\n"
+                    + (f"Cc: {m['cc']}\n" if m["cc"] else "")
+                    + f"Subject: {m['subject']}\n"
+                )
+                if m["attachments"]:
+                    meta += "Attachments: " + ", ".join(m["attachments"]) + "\n"
+                t.insert("end", meta, "meta")
+                text = strip_quoted(m["body"]) if hide.get() else m["body"]
+                t.insert("end", (text or "(no text content)") + "\n", "body")
+            t.config(state="disabled")
+
+        def save_txt() -> None:
+            p = filedialog.asksaveasfilename(
+                parent=win,
+                defaultextension=".txt",
+                initialfile=re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+                + "_thread.txt",
+            )
+            if not p:
+                return
+            with open(p, "w", encoding="utf-8") as f:
+                for m in msgs:
+                    f.write("=" * 70 + f"\nFrom: {m['from']}\nTo: {m['to']}\n")
+                    if m["cc"]:
+                        f.write(f"Cc: {m['cc']}\n")
+                    f.write(
+                        f"Date: {stamp(m)}\nSubject: {m['subject']}\n"
+                        + "-" * 70
+                        + f"\n{m['body']}\n\n"
+                    )
+            self.log_line(f"Saved thread to {p}", "ok")
+
+        ttk.Button(top, text="Save as .txt", command=save_txt).pack(side="right")
+        render()
+
     # ------------------------------------------------------------------ settings
     def _load_settings(self) -> dict:
         S = dict(DEFAULT_SETTINGS)
         S.update(read_json(SETTINGS_FILE, {}))
+        S.pop("claude_model", None)  # setting from the previous version
         if os.environ.get("GMAIL_ADDRESS"):
             S["sender_email"] = os.environ["GMAIL_ADDRESS"].strip()
         return S
@@ -1209,7 +1444,7 @@ class App(tk.Tk):
             "TNotebook", background=P["bg"], borderwidth=0, tabmargins=(8, 8, 8, 0)
         )
         s.configure(
-            "TNotebook.Tab", padding=(20, 9), font=self.fb, background="#E5E7EB"
+            "TNotebook.Tab", padding=(7, 9), font=self.fb, background="#E5E7EB"
         )
         s.map(
             "TNotebook.Tab",
@@ -1242,6 +1477,11 @@ class App(tk.Tk):
         self.today_lbl.pack(side="right", padx=14)
         self.acct_lbl = tk.Label(h, text="", bg=P["header"], fg="#9CA3AF", font=self.fs)
         self.acct_lbl.pack(side="right")
+        self.watch_lbl = tk.Label(
+            h, text="Inbox not connected", bg=P["header"], fg="#FCA5A5", font=self.fb, cursor="hand2"
+        )
+        self.watch_lbl.pack(side="right", padx=14)
+        self.watch_lbl.bind("<Button-1>", lambda e: self.start_watcher())
 
     def _tabs(self) -> None:
         self.nb = ttk.Notebook(self)
@@ -1249,15 +1489,28 @@ class App(tk.Tk):
         self.t_out, self.t_fu, self.t_add, self.t_log, self.t_set, self.t_help = (
             ttk.Frame(self.nb) for _ in range(6)
         )
+        self.t_today, self.t_inbox, self.t_jobs, self.t_li, self.t_ref = (
+            ttk.Frame(self.nb) for _ in range(5)
+        )
         for fr, name in (
+            (self.t_today, "  Today  "),
+            (self.t_inbox, "  Inbox  "),
+            (self.t_jobs, "  Jobs  "),
             (self.t_out, "  Outbox  "),
             (self.t_fu, "  Follow-ups  "),
+            (self.t_li, "  LinkedIn  "),
+            (self.t_ref, "  Referrals  "),
             (self.t_add, "  Add contacts  "),
             (self.t_log, "  Sent log  "),
             (self.t_set, "  Settings  "),
             (self.t_help, "  Help  "),
         ):
             self.nb.add(fr, text=name)
+        self._build_today()
+        self._build_inbox()
+        self._build_jobs()
+        self._build_li()
+        self._build_refs()
         self._build_outbox()
         self._build_follow()
         self._build_add()
@@ -1395,6 +1648,10 @@ class App(tk.Tk):
         if t.sortspec and t.sortspec[0] in t.colids:
             idx = t.colids.index(t.sortspec[0])
             rows = sorted(rows, key=lambda r: _nk(r[1][idx]), reverse=t.sortspec[1])
+        shown = (rows, t.sortspec)
+        if getattr(t, "shown", None) == shown:
+            return  # nothing changed: keep selection, scroll position and typing untouched
+        t.shown = (list(rows), t.sortspec)
         for cid in t.colids:
             arrow = (
                 (" \u25bc" if t.sortspec[1] else " \u25b2")
@@ -1407,7 +1664,12 @@ class App(tk.Tk):
         t.delete(*t.get_children())
         for i, (iid, vals, tag) in enumerate(rows):
             t.insert(
-                "", "end", iid=iid, values=vals, tags=(tag, "odd" if i % 2 else "even")
+                "",
+                "end",
+                iid=iid,
+                values=vals,
+                tags=(tag if isinstance(tag, tuple) else (tag,))
+                + ("odd" if i % 2 else "even",),
             )
         again = [i for i in keep if t.exists(i)]
         if again:
@@ -1461,6 +1723,7 @@ class App(tk.Tk):
         self.refresh_outbox()
         self.refresh_follow()
         self.refresh_log()
+        self.refresh_smart()
 
     # ------------------------------------------------------------------ worker plumbing
     def post(self, *item: Any) -> None:
@@ -1474,18 +1737,27 @@ class App(tk.Tk):
                     self.log_line(*rest)
                 elif kind == "refresh":
                     self.refresh_all()
+                elif kind == "thread":
+                    self.show_thread_window(*rest)
                 elif kind == "busy":
                     self.busy_lbl.config(text=rest[0])
                 elif kind == "done":
                     self.busy_lbl.config(text="")
                     self.refresh_all()
                     self.log_line(rest[0], rest[1] if len(rest) > 1 else "ok")
+                elif kind == "reply_sent":
+                    self.reply_sent(*rest)
+                else:
+                    self.smart_message(kind, rest)
         except queue.Empty:
             pass
+        except Exception as exc:  # one bad message must not stop the screen from updating
+            self.log_line(f"Screen update problem: {type(exc).__name__}: {exc}", "bad")
         self.after(200, self._poll)
 
-    def is_busy(self) -> bool:
-        return bool(self.worker and self.worker.is_alive())
+    def is_busy(self, lane: str = "mail") -> bool:
+        w = self.workers.get(lane)
+        return bool(w and w.is_alive())
 
     def ensure_password(self) -> bool:
         if self.S["sender_email"].strip().lower() == PLACEHOLDER_EMAIL:
@@ -1500,25 +1772,32 @@ class App(tk.Tk):
             return True
         pw = simpledialog.askstring(
             "Gmail App Password",
-            f"Enter the 16-character App Password for\n{self.S['sender_email']}\n"
-            "(kept in memory only):",
+            f"Enter the 16-character App Password for\n{self.S['sender_email']}",
             show="*",
             parent=self,
         )
         if not pw:
             return False
         self.password = pw.replace(" ", "").strip()
+        remember = vault.can_remember() and messagebox.askyesno(
+            "Remember it?",
+            "Remember this App Password in this PC's credential store, so the inbox connects by itself next time?\n\n"
+            "Anyone who can use your Windows account could then use it.",
+            parent=self,
+        )
+        vault.put("gmail", self.password, remember)
         return True
 
-    def start_task(self, target, *args) -> None:
-        if self.is_busy():
-            messagebox.showinfo("Busy", "Another task is still running.")
-            return
-        if not self.ensure_password():
-            return
-        self.stop_flag.clear()
-        self.worker = threading.Thread(target=target, args=args, daemon=True)
-        self.worker.start()
+    def start_task(self, target, *args, lane: str = "mail", need_password: bool = True) -> bool:
+        """Each lane runs on its own: sending, replying, mail lookups, web lookups and job checks never wait for each other."""
+        if self.is_busy(lane):
+            messagebox.showinfo("Busy", "That is already running. You can keep using the rest of the app.")
+            return False
+        if need_password and not self.ensure_password():
+            return False
+        self.workers[lane] = threading.Thread(target=target, args=args, daemon=True)
+        self.workers[lane].start()
+        return True
 
     def test_login(self) -> None:
         def run() -> None:
@@ -1538,7 +1817,8 @@ class App(tk.Tk):
                     )
                 self.post("done", "Gmail connection verified.", "ok")
             except Exception as exc:
-                self.password = None
+                if isinstance(exc, (smtplib.SMTPAuthenticationError, imaplib.IMAP4.error)):
+                    self.password = None
                 self.post(
                     "done",
                     f"Login test failed: {exc}. Use an App Password and make sure IMAP is enabled in Gmail settings.",
@@ -1774,6 +2054,8 @@ class App(tk.Tk):
             self.o_state.config(text="")
             return
         c = self.cur_contact()
+        if c and self._typing("o", c.email, self.o_text, self.o_subject.get()):
+            return
         if not c:
             self.o_title.config(text="Select a contact")
             self.o_note.config(text="")
@@ -1801,6 +2083,7 @@ class App(tk.Tk):
             if c.attach_resume is None
             else c.attach_resume
         )
+        self._loaded("o", c.email, self.o_text, self.o_subject.get())
         st = self.contact_status(c)
         self.o_state.config(
             text=st.upper(),
@@ -1810,6 +2093,14 @@ class App(tk.Tk):
                 "Disabled": "#9CA3AF",
             }.get(st, P["muted"]),
         )
+
+    def _loaded(self, key: str, who: str, text: tk.Text, extra: str) -> None:
+        self.__dict__.setdefault("_edit", {})[key] = (who, text.get("1.0", "end-1c"), extra)
+
+    def _typing(self, key: str, who: str, text: tk.Text, extra: str) -> bool:
+        """True while the same person is open with unsaved edits, so a background refresh must not reload the box."""
+        old = self.__dict__.setdefault("_edit", {}).get(key)
+        return bool(old and old[0] == who and (text.get("1.0", "end-1c"), extra) != old[1:])
 
     def save_contact(self, quiet: bool = False) -> bool:
         c = self.cur_contact()
@@ -1827,6 +2118,7 @@ class App(tk.Tk):
             self.o_subject.get().strip(),
         )
         c.attach_resume = self.o_attach.get()
+        self._loaded("o", c.email, self.o_text, self.o_subject.get())
         if changed and c.approved:
             c.approved = False
             self.log_line(
@@ -2113,7 +2405,7 @@ class App(tk.Tk):
             top2, text="1. Sync threads", command=self.sync_threads_clicked
         ).pack(side="left", padx=(0, 4))
         ttk.Button(
-            top2, text="2. Check replies & bounces", command=self.check_replies_clicked
+            top2, text="2. See replies (automatic)", command=self.check_replies_clicked
         ).pack(side="left")
         self.f_tree = self.tree(
             left,
@@ -2230,6 +2522,9 @@ class App(tk.Tk):
         ttk.Button(
             b2r, text="They replied (stop follow-ups)", command=self.mark_replied_follow
         ).pack(side="left")
+        ttk.Button(
+            b2r, text="View thread", command=lambda: self.view_thread(self.f_tree)
+        ).pack(side="left", padx=6)
         b2r.pack(side="bottom", fill="x", pady=(6, 0))
         b.pack(side="bottom", fill="x")
         opts.pack(side="bottom", fill="x", pady=6)
@@ -2244,7 +2539,7 @@ class App(tk.Tk):
             [],
         )
         for email, e in sorted(
-            self.sent.entries.items(),
+            list(self.sent.entries.items()),
             key=lambda kv: kv[1].get("sent_at") or kv[1].get("sent_date") or "",
         ):
             state, wd, stage = followup_state(e, self.S)
@@ -2326,12 +2621,12 @@ class App(tk.Tk):
         self.fill_tree(self.f_tree, [(a, b, c) for a, b, c, _ in rows])
         due = sum(
             1
-            for e in self.sent.entries.values()
+            for e in list(self.sent.entries.values())
             if followup_state(e, self.S)[0] == "due"
         )
         n_app = sum(
             1
-            for em, e in self.sent.entries.items()
+            for em, e in list(self.sent.entries.items())
             if self.drafts.get(em, {}).get("approved")
             and self.drafts[em].get("stage") == followup_state(e, self.S)[2]
             and followup_state(e, self.S)[0] not in ("replied", "bounced", "done")
@@ -2388,6 +2683,8 @@ class App(tk.Tk):
             return
         email, e = cur
         state, wd, stage = followup_state(e, self.S)
+        if self._typing("f", f"{email}#{stage}", self.f_text, self.f_update.get()):
+            return
         d = self.get_draft(email, e, stage)
         subj = e.get("thread_subject") or e.get("subject")
         self.f_title.config(text=f"{e.get('name', email)}   <{email}>")
@@ -2406,6 +2703,7 @@ class App(tk.Tk):
         self.f_update.set(d.get("update", ""))
         self.f_text.delete("1.0", "end")
         self.f_text.insert("1.0", d["body"])
+        self._loaded("f", f"{email}#{stage}", self.f_text, self.f_update.get())
         self.f_attach.set(bool(d.get("attach")))
         approved = bool(d.get("approved"))
         self.f_state.config(
@@ -2439,6 +2737,7 @@ class App(tk.Tk):
             attach=self.f_attach.get(),
             auto=(body == render_followup(self.S, e, stage, upd)),
         )
+        self._loaded("f", f"{email}#{stage}", self.f_text, self.f_update.get())
         write_json_atomic(DRAFTS_FILE, self.drafts)
         if not quiet:
             self.log_line(f"Saved follow-up draft for {e.get('name')}.", "ok")
@@ -2459,6 +2758,7 @@ class App(tk.Tk):
             auto=True,
         )
         write_json_atomic(DRAFTS_FILE, self.drafts)
+        self._edit.pop("f", None)
         self.show_follow()
 
     def preview_follow(self) -> None:
@@ -2659,7 +2959,7 @@ class App(tk.Tk):
 
     def send_approved_follow(self) -> None:
         jobs = []
-        for email, e in self.sent.entries.items():
+        for email, e in list(self.sent.entries.items()):
             state, wd, stage = followup_state(e, self.S)
             d = self.drafts.get(email)
             if (
@@ -2695,20 +2995,55 @@ class App(tk.Tk):
         )
 
     def run_jobs(self, jobs: list[Job]) -> None:
-        self.start_task(self._run_jobs, jobs)
+        """Queue emails. Replies go out at once on their own lane; more can be added while others are being sent."""
+        if not jobs or not self.ensure_password():
+            return
+        lane = "reply" if jobs[0].kind == "reply" else "send"
+        with self.queue_lock:
+            fresh = [j for j in jobs if (j.kind, j.email.lower()) not in self.pending]
+            self.pending |= {(j.kind, j.email.lower()) for j in fresh}
+            self.queues[lane].extend(fresh)
+            idle = lane not in self.running
+            if idle and fresh:
+                self.running.add(lane)
+                if lane == "send":
+                    self.stop_flag.clear()
+        if len(fresh) < len(jobs):
+            self.log_line(f"{len(jobs) - len(fresh)} already in the queue, not added twice.", "warn")
+        if idle and fresh:
+            self.workers[lane] = threading.Thread(target=self._run_jobs, args=(lane,), daemon=True)
+            self.workers[lane].start()
+        elif fresh:
+            self.log_line(f"Added {len(fresh)} to the running queue.", "info")
 
-    def _run_jobs(self, jobs: list[Job]) -> None:
+    def _next_job(self, lane: str) -> Job | None:
+        with self.queue_lock:
+            q = self.queues[lane]
+            if lane == "send" and self.stop_flag.is_set():
+                for j in q:
+                    self.pending.discard((j.kind, j.email.lower()))
+                if q:
+                    self.post("log", f"Stopped. {len(q)} not sent; they stay approved.", "warn")
+                q.clear()
+            if q:
+                return q.popleft()
+            self.running.discard(lane)
+            return None
+
+    def _run_jobs(self, lane: str) -> None:
         ok = fail = 0
         mb: Mailbox | None = None
         try:
-            for i, job in enumerate(jobs, 1):
-                if self.stop_flag.is_set():
-                    self.post("log", "Stopped by user.", "warn")
-                    break
-                if self.sent.sent_today() >= int(self.S["daily_limit"]):
+            while (job := self._next_job(lane)) is not None:
+                key = (job.kind, job.email.lower())
+                if job.kind != "reply" and self.sent.sent_today() >= int(self.S["daily_limit"]):
                     self.post("log", "Daily limit reached - stopping.", "warn")
-                    break
-                self.post("busy", f"Sending {i}/{len(jobs)}...")
+                    self.stop_flag.set()
+                    with self.queue_lock:
+                        self.pending.discard(key)
+                    continue
+                self.post("busy", f"Sending to {job.name} ({len(self.queues[lane])} waiting)")
+                fatal = False
                 try:
                     needs_mailbox = job.kind == "follow" or (
                         job.kind == "reply"
@@ -2723,6 +3058,8 @@ class App(tk.Tk):
                     self.post(
                         "log", f"Sent {job.kind} -> {job.name} <{job.email}>", "ok"
                     )
+                    if job.kind == "reply":
+                        self.post("reply_sent", job.email.lower())
                     self.post("refresh")
                 except Exception as exc:
                     fail += 1
@@ -2731,19 +3068,33 @@ class App(tk.Tk):
                         f"NOT sent -> {job.email}: {type(exc).__name__}: {exc}",
                         "bad",
                     )
+                    if isinstance(exc, (imaplib.IMAP4.abort, OSError)) and mb:
+                        mb.__exit__()  # dropped connection: reconnect for the next one
+                        mb = None
                     if isinstance(exc, smtplib.SMTPAuthenticationError):
                         self.password = None
-                        break
-                if i < len(jobs) and not self.stop_flag.is_set():
+                        fatal = True
+                finally:
+                    with self.queue_lock:
+                        self.pending.discard(key)
+                if fatal:
+                    with self.queue_lock:
+                        for j in self.queues[lane]:
+                            self.pending.discard((j.kind, j.email.lower()))
+                        self.queues[lane].clear()
+                    continue
+                if lane == "send" and self.queues[lane] and not self.stop_flag.is_set():
                     wait = random.randint(
                         int(self.S["delay_min"]), int(self.S["delay_max"])
                     )
                     for s in range(wait, 0, -1):
                         if self.stop_flag.is_set():
                             break
-                        self.post("busy", f"Next email in {s}s ({i}/{len(jobs)} done)")
+                        self.post("busy", f"Next email in {s}s ({len(self.queues[lane])} waiting)")
                         time.sleep(1)
         finally:
+            with self.queue_lock:
+                self.running.discard(lane)
             if mb:
                 mb.__exit__()
             self.post(
@@ -2781,6 +3132,10 @@ class App(tk.Tk):
             raise RuntimeError("marked replied - follow-up skipped")
         if job.kind == "reply" and not e.get("replied"):
             raise RuntimeError("contact is not marked replied - reply skipped")
+        if job.kind == "follow":
+            if job.stage != followup_state(e, self.S)[2]:
+                raise RuntimeError("this follow-up was already sent")
+            self._last_look(email, e, mb)
         self._resolve_thread(email, e, mb)
         tid, subj = e.get("thread_message_id"), (
             e.get("thread_subject") or e.get("subject") or ""
@@ -2851,6 +3206,17 @@ class App(tk.Tk):
             d["approved"] = False
             write_json_atomic(DRAFTS_FILE, self.drafts)
 
+    def _last_look(self, email: str, e: dict, mb: Mailbox | None) -> None:
+        """Right before a follow-up: did they answer in the meantime? Then do not send it."""
+        answered = self.cache.has_human_reply(email, float(e.get("reply_cleared_ts") or 0))
+        since = parse_day(e.get("sent_at") or e.get("sent_date"))
+        if not answered and not self.watcher_fresh() and mb and since and not e.get("reply_cleared_ts"):
+            answered = mb.reply_since(
+                email, since, e.get("thread_message_id"), e.get("thread_subject") or e.get("subject")
+            )
+        if answered:
+            raise RuntimeError("they have replied - follow-up cancelled, see the Inbox tab")
+
     def _resolve_thread(self, email: str, e: dict, mb: Mailbox | None) -> None:
         if e.get("thread_message_id") or mb is None:
             return
@@ -2868,7 +3234,7 @@ class App(tk.Tk):
     def sync_threads_clicked(self) -> None:
         todo = [
             em
-            for em, e in self.sent.entries.items()
+            for em, e in list(self.sent.entries.items())
             if not e.get("thread_message_id") and not e.get("replied")
         ]
         if not todo:
@@ -2883,8 +3249,6 @@ class App(tk.Tk):
         try:
             with Mailbox(self.S["sender_email"], self.password) as mb:
                 for i, em in enumerate(emails, 1):
-                    if self.stop_flag.is_set():
-                        break
                     self.post("busy", f"Linking threads {i}/{len(emails)}")
                     self._resolve_thread(em, self.sent.entries[em], mb)
                     if self.sent.entries[em].get("thread_message_id"):
@@ -2907,67 +3271,9 @@ class App(tk.Tk):
             )
 
     def check_replies_clicked(self) -> None:
-        todo = [
-            em
-            for em, e in self.sent.entries.items()
-            if not e.get("bounced")
-            and (not e.get("replied") or not e.get("reply_details"))
-        ]
-        if todo:
-            self.start_task(self._check_replies, todo)
-
-    def _check_replies(self, emails: list[str]) -> None:
-        replied = bounced = reply_details_updated = 0
-        try:
-            with Mailbox(self.S["sender_email"], self.password) as mb:
-                days = [
-                    parse_day(
-                        self.sent.entries[em].get("sent_at")
-                        or self.sent.entries[em].get("sent_date")
-                    )
-                    for em in emails
-                ]
-                days = [d for d in days if d]
-                if days:
-                    self.post("busy", "Looking for bounce notices...")
-                    hits = mb.bounced(min(days), set(emails))
-                    with self.sent.lock:
-                        for em in hits:
-                            self.sent.entries[em]["bounced"] = True
-                            bounced += 1
-                for i, em in enumerate(emails, 1):
-                    if self.stop_flag.is_set():
-                        break
-                    e = self.sent.entries[em]
-                    since = parse_day(e.get("sent_at") or e.get("sent_date"))
-                    if e.get("bounced") or not since:
-                        continue
-                    self.post("busy", f"Checking replies {i}/{len(emails)}")
-                    got = mb.reply_since(
-                        em,
-                        since,
-                        e.get("thread_message_id"),
-                        e.get("thread_subject") or e.get("subject"),
-                    )
-                    if got:
-                        with self.sent.lock:
-                            if not e.get("replied"):
-                                replied += 1
-                            e["replied"] = True
-                            e["replied_at"] = got.get("date")
-                            e["reply_details"] = got
-                            reply_details_updated += 1
-                with self.sent.lock:
-                    self.sent.save()
-            self.post(
-                "done",
-                f"Inbox check: {replied} new repl{'y' if replied == 1 else 'ies'}, "
-                f"{reply_details_updated} reply header(s) refreshed, {bounced} bounce(s). "
-                "They are excluded from follow-ups.",
-                "ok",
-            )
-        except Exception as exc:
-            self.post("done", f"Inbox check failed: {exc}", "bad")
+        """Replies arrive by themselves. This only asks the watcher to look right now."""
+        self.start_watcher()
+        self.nb.select(self.t_inbox)
 
     # ================================================================== ADD CONTACTS
     def _build_add(self) -> None:
@@ -3038,7 +3344,7 @@ class App(tk.Tk):
             return "already sent"
         if self.store.get(em):
             return "exists (unsent)"
-        return "new"
+        return self.name_block(d["name"], company_from_email(em)) or "new"
 
     def parse_clicked(self) -> None:
         self.parsed, errors = parse_contacts_text(self.a_text.get("1.0", "end"))
@@ -3056,7 +3362,7 @@ class App(tk.Tk):
                 (
                     d["email"],
                     (st, d["name"], d["email"], d["subject"]),
-                    {"new": "ok", "already sent": "muted"}.get(st, "due"),
+                    {"new": "ok", "already sent": "muted", "emailed before": "bad", "on your exclude list": "bad"}.get(st, "due"),
                 )
             )
         self.fill_tree(self.a_tree, rows)
@@ -3140,7 +3446,7 @@ class App(tk.Tk):
         for text, cmd in (
             ("Export CSV...", self.export_log),
             ("Import log file...", self.import_log),
-            ("Check replies & bounces", self.check_replies_clicked),
+            ("Open inbox", self.check_replies_clicked),
             ("Sync threads", self.sync_threads_clicked),
         ):
             ttk.Button(top, text=text, command=cmd).pack(side="right", padx=3)
@@ -3205,8 +3511,11 @@ class App(tk.Tk):
         ttk.Button(
             bar, text="Select all shown", command=lambda: self.select_all(self.l_tree)
         ).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Reply in thread", command=self.reply_to_selected).pack(
+            side="left", padx=(0, 6)
+        )
         ttk.Button(
-            bar, text="Reply in thread", command=self.reply_to_selected
+            bar, text="View thread", command=lambda: self.view_thread(self.l_tree)
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
             bar, text="Mark replied", command=lambda: self._log_flag("replied", True)
@@ -3223,6 +3532,7 @@ class App(tk.Tk):
             style="Danger.TButton",
             command=self.remove_log,
         ).pack(side="right")
+        self.l_tree.bind("<Double-1>", lambda e: self.view_thread(self.l_tree))
         self.l_tree.pack(fill="both", expand=True)
 
     def reply_to_selected(self) -> None:
@@ -3246,10 +3556,6 @@ class App(tk.Tk):
                 "Bounced address", "A reply cannot be sent to a bounced address."
             )
             return
-        if self.sent.sent_today() >= int(self.S["daily_limit"]):
-            messagebox.showwarning("Daily limit", "Daily limit reached (see Settings).")
-            return
-
         reply_details = e.get("reply_details") or {}
         original_subject = e.get("thread_subject") or e.get("subject") or ""
         subject = reply_details.get("subject") or (
@@ -3259,9 +3565,7 @@ class App(tk.Tk):
             else "Re: your reply"
         )
         to_defaults = (
-            reply_details.get("reply_to")
-            or reply_details.get("from")
-            or [email]
+            reply_details.get("reply_to") or reply_details.get("from") or [email]
         )
         to_defaults = list(dict.fromkeys(to_defaults))
         to_default_keys = {address.casefold() for address in to_defaults}
@@ -3322,8 +3626,8 @@ class App(tk.Tk):
             ttk.Label(
                 frame,
                 text=(
-                    "Reply headers are not saved yet. Click Check replies & bounces "
-                    "to fetch the actual subject and reply-all recipients."
+                    "This reply has not been read from Gmail yet. Check the recipients "
+                    "and subject yourself before sending."
                 ),
                 style="Muted.TLabel",
                 wraplength=650,
@@ -3335,6 +3639,11 @@ class App(tk.Tk):
         first = str(e.get("name") or "").strip().split()
         text.insert("1.0", f"Hi {first[0] if first else 'there'},\n\n")
         text.pack(fill="both", expand=True, pady=(4, 8))
+
+        attach_var = tk.BooleanVar(value=bool(self.S["followup_attach_resume"]))
+        ttk.Checkbutton(frame, text="Attach resume", variable=attach_var).pack(
+            anchor="w", pady=(0, 8)
+        )
 
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
@@ -3361,8 +3670,7 @@ class App(tk.Tk):
             cc_addresses = [
                 address
                 for address in cc_addresses
-                if address.casefold()
-                not in {to.casefold() for to in to_addresses}
+                if address.casefold() not in {to.casefold() for to in to_addresses}
             ]
             chosen_subject = subject_var.get().strip()
             if not chosen_subject:
@@ -3370,10 +3678,29 @@ class App(tk.Tk):
                     "Subject is empty", "Enter a subject before sending.", parent=dialog
                 )
                 return
+            attach = attach_var.get()
+            if attach and not resume_file(self.S).is_file():
+                messagebox.showerror(
+                    "Resume not found",
+                    f"Resume file not found:\n{resume_file(self.S)}",
+                    parent=dialog,
+                )
+                return
+            mentions_attachment = bool(
+                re.search(r"\battach(ed|ing|ment)?\b|\bresume\b", body, re.I)
+            )
+            if mentions_attachment and not attach:
+                if not messagebox.askyesno(
+                    "Check this",
+                    "Your message mentions an attachment/resume but 'Attach resume' is OFF.\n\nContinue anyway?",
+                    parent=dialog,
+                ):
+                    return
             recipient_summary = (
                 f"To: {', '.join(to_addresses)}\n"
                 f"Cc: {', '.join(cc_addresses) or '(none)'}\n"
-                f"Subject: {chosen_subject}"
+                f"Subject: {chosen_subject}\n"
+                f"Resume attached: {'Yes' if attach else 'No'}"
             )
             mode = "Reply all" if len(to_addresses) + len(cc_addresses) > 1 else "Reply"
             if not messagebox.askyesno(
@@ -3390,7 +3717,7 @@ class App(tk.Tk):
                 chosen_subject,
                 greeting,
                 paragraphs,
-                False,
+                attach,
                 to_addrs=to_addresses,
                 cc_addrs=cc_addresses,
             )
@@ -3403,7 +3730,7 @@ class App(tk.Tk):
 
     def refresh_log(self) -> None:
         f, q, rows = self.l_filter.get(), self.l_search.get().lower().strip(), []
-        for em, e in self.sent.entries.items():
+        for em, e in list(self.sent.entries.items()):
             st = followup_state(e, self.S)[0]
             if f == "Due for follow-up" and st != "due":
                 continue
@@ -3447,6 +3774,8 @@ class App(tk.Tk):
     def _log_flag(self, key: str, val: bool) -> None:
         for em in self.sel_ids(self.l_tree):
             self.sent.entries[em][key] = val
+            if key == "replied":
+                self.sent.entries[em]["reply_cleared_ts"] = 0 if val else time.time()
         self.sent.save()
         self.refresh_all()
 
@@ -3490,7 +3819,7 @@ class App(tk.Tk):
                     "thread_status",
                 ]
             )
-            for em, e in self.sent.entries.items():
+            for em, e in list(self.sent.entries.items()):
                 w.writerow(
                     [
                         em,
@@ -3526,6 +3855,9 @@ class App(tk.Tk):
             ("followup_wait_workdays", "First follow-up after (working days)", "i"),
             ("followup_gap_workdays", "Gap between follow-ups (working days)", "i"),
             ("max_followups", "Max follow-ups per person", "i"),
+            ("poll_seconds", "Look for new mail every (s)", "i"),
+            ("job_check_hours", "Check job portals every (h, 0 = off)", "i"),
+            ("weekly_invites", "LinkedIn invites per week", "i"),
         ]
         for r, (key, label, kind) in enumerate(spec):
             ttk.Label(grid, text=label, style="Card.TLabel").grid(
@@ -3561,29 +3893,59 @@ class App(tk.Tk):
         self.tpl2 = self.text_widget(c, 5)
         self.tpl2.pack(fill="x")
         self.tpl2.insert("1.0", self.S["followup_template_2"])
+        self.li_tpl: dict[str, tk.Text] = {}
+        for key, label in (
+            ("li_template_first", "LinkedIn first message  ({first} {role} {company} {about} {sender} {mobile})"),
+            ("li_template_fu1", "LinkedIn follow-up 1"),
+            ("li_template_fu2", "LinkedIn follow-up 2 (final)"),
+        ):
+            ttk.Label(c, text=label, style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
+            self.li_tpl[key] = self.text_widget(c, 6)
+            self.li_tpl[key].pack(fill="x")
+            self.li_tpl[key].insert("1.0", self.S[key])
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(anchor="w", pady=12)
         ttk.Button(
-            c, text="Save settings", style="Accent.TButton", command=self.save_settings
-        ).pack(anchor="w", pady=12)
+            row, text="Save settings", style="Accent.TButton", command=self.save_settings
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            row, text="Forget saved password", command=self.forget_keys
+        ).pack(side="left")
+
+    def forget_keys(self) -> None:
+        if messagebox.askyesno("Forget keys", "Remove the Gmail App Password saved on this PC?"):
+            for name in (*vault.ENV, "claude", "hunter"):  # also clears keys saved by older versions
+                vault.forget(name)
+            self.log_line("Saved password and keys removed.", "ok")
 
     def save_settings(self) -> None:
-        S = dict(self.S)
+        S, old_mail = dict(self.S), (self.S["sender_email"], self.S["poll_seconds"])
         for key, v in self.set_vars.items():
             if isinstance(v, tk.BooleanVar):
                 S[key] = bool(v.get())
             elif isinstance(DEFAULT_SETTINGS[key], int):
-                S[key] = int(v.get())
+                try:
+                    S[key] = max(0, int(v.get()))
+                except ValueError:
+                    messagebox.showinfo("Settings", f"'{v.get()}' is not a whole number.")
+                    return
             else:
                 S[key] = v.get().strip()
         S["followup_template_1"], S["followup_template_2"] = (
             self.tpl1.get("1.0", "end-1c").strip(),
             self.tpl2.get("1.0", "end-1c").strip(),
         )
+        S.update({k: t.get("1.0", "end-1c").strip() for k, t in self.li_tpl.items()})
         if S["delay_min"] > S["delay_max"]:
             S["delay_min"], S["delay_max"] = S["delay_max"], S["delay_min"]
         self.S = S
         write_json_atomic(SETTINGS_FILE, S)
         self._update_sig()
         self.log_line("Settings saved.", "ok")
+        if S["sender_email"] != old_mail[0]:
+            self.password = None
+        if (S["sender_email"], S["poll_seconds"]) != old_mail:
+            self.restart_watcher()
         self.refresh_all()
 
     # ================================================================== HELP

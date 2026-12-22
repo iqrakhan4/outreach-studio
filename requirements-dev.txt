@@ -1,4 +1,4 @@
-# The app itself needs nothing beyond Python 3.10+ (standard library + tkinter).
-# These are only for development:
+# Only for development (tests and lint). The app's own needs are in requirements.txt.
+-r requirements.txt
 pytest>=8
 ruff>=0.5

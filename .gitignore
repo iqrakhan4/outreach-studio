@@ -8,6 +8,7 @@ followup_drafts.json
 email_previews/
 demo_data/
 *.pdf
+*.PDF
 .env
 
 # Python / tooling
@@ -26,3 +27,19 @@ dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# Outreach Studio v3 data - never commit these either
+mail_cache.db
+mail_cache.db-*
+people.json
+jobs_store.json
+excluded_people.txt
+linkedin_notes.txt
+python_cmd.txt
+setup_check.txt
+start_error.txt
+_to_delete/
+*.whl
+*.zip
+career_portal_monitor/data/
+career_portal_monitor/reports/

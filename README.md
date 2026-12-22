@@ -1,10 +1,10 @@
 # Outreach Studio
 
-A small desktop app for sending **personal, review-first job-search emails** from your own Gmail, and for keeping track of every one of them afterwards: who you wrote to, who replied, who bounced, and who is due a follow-up.
+A desktop app for a job search done one person at a time: **personal, review-first emails** from your own Gmail, a live inbox that sorts the answers and reminds you when to check in, a LinkedIn tracker, a referral list, and a job board reader that keeps only the jobs that fit.
 
 It runs on your own computer. Your contacts, sent log and inbox copy stay in plain files there; there is no server and no account.
 
-![Outbox](docs/images/outbox.png)
+![Today tab: everything due today](docs/images/today.png)
 
 ## Why I built this
 
@@ -15,7 +15,7 @@ When you are applying for jobs, the best replies usually come from a short, hone
 - Within a week I could no longer remember who I had written to, who had replied, who had bounced, and who needed a nudge.
 - Follow-ups sent as brand new emails look pushy. A follow-up **inside the original thread** looks like what it is: a polite reminder.
 
-So I built a tool around one rule: **nothing is sent until a human has read and approved it.** The app does the boring parts (threading, record keeping, follow-up dates, bounce detection) and leaves the judgement to me.
+So I built a tool around one rule: **nothing is sent until a human has read and approved it.** The app does the boring parts (threading, record keeping, follow-up dates, reading replies, remembering when to check in, reading job descriptions) and leaves the judgement to me.
 
 ## How I actually use it
 
@@ -58,11 +58,19 @@ Safety rails, all on by default:
 
 ## Screenshots
 
-| Follow-ups | Add contacts | Sent log |
+| Inbox, with a reply ready | Jobs that fit | LinkedIn |
 |---|---|---|
-| ![Follow-ups](docs/images/followups.png) | ![Add contacts](docs/images/add_contacts.png) | ![Sent log](docs/images/sent_log.png) |
+| ![Inbox](docs/images/inbox.png) | ![Jobs](docs/images/jobs.png) | ![LinkedIn](docs/images/linkedin.png) |
 
-*Screenshots are from version 1 and use fictional demo data. The newer tabs (Today, Inbox, Jobs, LinkedIn, Referrals) are not shown yet.*
+| Referrals | Follow-ups | Outbox |
+|---|---|---|
+| ![Referrals](docs/images/referrals.png) | ![Follow-ups](docs/images/followups.png) | ![Outbox](docs/images/outbox.png) |
+
+| Add contacts | Sent log |
+|---|---|
+| ![Add contacts](docs/images/add_contacts.png) | ![Sent log](docs/images/sent_log.png) |
+
+*All screenshots use the fictional demo data from `examples/make_demo_data.py`.*
 
 ## Quick start
 
@@ -87,7 +95,7 @@ OUTREACH_DIR=demo_data python3 outreach_studio.py        # macOS / Linux
 $env:OUTREACH_DIR="demo_data"; python outreach_studio.py  # Windows PowerShell
 ```
 
-The demo folder contains fictional people at `example.com`. You can click around safely; nothing can be sent unless you enter real Gmail credentials.
+The demo folder fills every tab with fictional people and companies (`.example` addresses): replies in the Inbox, check-in reminders, jobs, a LinkedIn list and referrals. You can click around safely; nothing can be sent unless you enter real Gmail credentials, and the inbox stays disconnected.
 
 ### Connect your Gmail
 
@@ -197,7 +205,7 @@ Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Does it work with Outlook or other providers?** Not yet. It uses Gmail's SMTP and IMAP servers. Other providers would need small changes to the connection settings.
 
-**Why an App Password and not "Sign in with Google"?** It keeps the app fully local, with no Google Cloud project to set up. The trade-off is that you create the password yourself, and the app never stores it.
+**Why an App Password and not "Sign in with Google"?** It keeps the app fully local, with no Google Cloud project to set up. The trade-off is that you create the password yourself. The app keeps it in memory, or in your system's password store if you ask it to, never in its own files.
 
 **Will it get my account blocked?** Sending to a small number of real people, with personal text and sensible pauses, is normal use. Bulk sending of identical text is not what this is for, and Gmail may restrict accounts that do it.
 

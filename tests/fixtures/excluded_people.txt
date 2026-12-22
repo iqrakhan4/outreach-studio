@@ -1,0 +1,3 @@
+# People the app must never suggest as new contacts. One per line: Name - Company
+Tara Das - GE HealthCare
+Vikas Arora - Example Bank

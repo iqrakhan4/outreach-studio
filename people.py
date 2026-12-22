@@ -34,7 +34,7 @@ FROM_NOTES = "From your notes."
 
 DM_RECRUITER = (
     "Hi {first},\n\nI recently came across the {role} opening at {company} and wanted to reach out to you about it. "
-    "During my internship at HyperVerge, I worked with large-scale onboarding and API datasets using SQL and Python.\n\n"
+    "[One line about your experience: the tools you use and a project that fits the role.]\n\n"
     "I'd appreciate your guidance on whether my profile could be considered for this opportunity.\n\nRegards,\n{sender}\n{mobile}"
 )
 DM_FU1 = (
@@ -115,7 +115,7 @@ def company_from_email(email: str) -> str:
     d = email.split("@")[-1].lower()
     if not d or d in PUBLIC_MAIL:
         return ""
-    parts = [p for p in d.split(".") if p not in ("com", "co", "in", "org", "net", "io", "ai", "uk", "us", "global")]
+    parts = [p for p in d.split(".") if p not in ("com", "co", "in", "org", "net", "io", "ai", "uk", "us", "global", "example", "test")]
     return (parts[-1] if parts else d).replace("-", " ").title()
 
 

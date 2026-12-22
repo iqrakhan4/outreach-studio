@@ -1058,7 +1058,7 @@ EXAMPLE = """Contact(
     greeting="Hi Jane,",
     paragraphs=[
         "I recently applied for the Data Analyst role at Example Co and wanted to reach out directly.",
-        "I am a Computer Engineering graduate with six months of BFSI analytics experience at HyperVerge, using Python, SQL and Power BI.",
+        "I am a computer science graduate with an analytics internship behind me, and I work in Python, SQL and Power BI.",
         "I have attached my resume and would be grateful if you could direct my application to the right team.",
     ],
     address_note="Email from the company website.",
@@ -1135,7 +1135,7 @@ Check-in reminders: when someone wrote back and you answered, the app works out 
 Out-of-office replies to follow-ups hold the next follow-up until the person is back.
 
 ## Jobs tab
-Reads the company career pages in Portals once a day while the app is open, then opens every new job and reads its description. New: Mumbai or Pune, full time, posted in the last 30 days, asks for at most 1 year (or 0-2 years / freshers), and uses at least two of your skills. Needs a look: a real posting that does not say the experience or has almost no description. Everything else (senior roles, internships, company service pages, old posts) is left out. Green rows are companies where you already know somebody.
+Reads the company career pages in Portals once a day while the app is open, then opens every new job and reads its description. New: in your cities (career_portal_monitor/config.json), full time, posted in the last 30 days, asks for at most 1 year (or 0-2 years / freshers), and uses at least two of your skills. Needs a look: a real posting that does not say the experience or has almost no description. Everything else (senior roles, internships, company service pages, old posts) is left out. Green rows are companies where you already know somebody.
 
 ## LinkedIn tab
 Paste from LinkedIn: open the chat or profile, Ctrl+A, Ctrl+C, then this button. Name, title, company, role and job ID from your note, and who wrote last are read for you, and the next step is set.

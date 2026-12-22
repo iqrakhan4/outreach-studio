@@ -1,15 +1,18 @@
 # Career Portal Monitor
 
-A local automation for monitoring selected company career portals and identifying newly published analytics roles relevant to a 0–2-year candidate in Mumbai or Pune.
+Reads company career portals and keeps only new jobs whose description fits the candidate. Outreach Studio's Jobs tab uses it; it also runs on its own. The included `c## What it does
 
-## What it does
+- Checks the 66 career portals listed in `config.json`: Workday and Oracle Cloud job feeds where a company has them, a normal page request otherwise, and Chromium for JavaScript-heavy pages.
+- Keeps titles that name a job (analyst, data engineer, MIS executive, management trainee...), not service pages such as "Data Quality Management".
+- **Opens every new job and reads its description** (Workday and Oracle job details, or the job page and its JobPosting data):
+  - **match**: in an allowed city, full time, posted in the last 30 days, asks for at most `max_required_years` (or says 0–2 years / freshers), and names at least two skills from the skills list.
+  - **check**: a real posting that does not state the experience, or has almost no description.
+  - everything else is left out: senior roles, internships, contract or part-time jobs, old posts, pages that are not a job posting.
+- Each kept job carries short reasons, for example "Experience: 0-2 years" and "Skills: SQL, Power BI".
+- Remembers previously seen jobs in `data/seen_jobs.json`, so known jobs are not read again.
+- Produces CSV and HTML reports under `reports/`, and can email the HTML report through SMTP.
 
-- Checks more than 50 career portals listed in `config.json`, spanning financial-data firms, banks, global financial institutions, analytics companies, research firms and consulting/technology employers.
-- Uses a normal HTTP request when possible and Chromium for JavaScript-heavy portals.
-- Searches for analytics, BI, data quality, research, reporting and related roles.
-- Includes Mumbai and Pune; excludes Thane, Navi Mumbai and Airoli.
-- Rejects visibly senior titles and roles whose stated minimum experience exceeds two years.
-- Remembers previously seen matching vacancies in `data/seen_jobs.json`.
+jobs.json`.
 - Produces both CSV and HTML reports under `reports/`.
 - Optionally emails the HTML report through SMTP.
 
@@ -79,17 +82,16 @@ Use an absolute path, not the example path above.
 
 ## Adjust filters or companies
 
-Edit `config.json`:
+Edit `config.json` (or use *Jobs > Portals* in Outreach Studio):
 
-- Add/remove portal objects under `sources`.
-- Add role titles under `role_keywords`.
-- Change allowed or excluded locations.
-- Set `max_experience_years`.
-- Set `allow_unspecified_experience` to `false` for a stricter filter.
+- Add or remove portal objects under `sources`.
+- `filters.locations` and `filters.excluded_locations`: cities to keep and to drop.
+- `filters.max_required_years`: the most years of experience a job may ask for.
+- `filters.role_keywords`: extra words that make a title worth reading.
 
 ## Important limitations
 
-Career websites change their HTML and anti-bot controls. The program records portal failures in every report, but an individual source may eventually require a custom extractor. Experience filtering is text-based; a role that does not publish experience is retained for manual review. Always open the official job page and confirm the location, deadline and eligibility before applying.
+Career websites change their HTML and anti-bot controls. The program records portal failures in every report, but an individual source may eventually require a custom extractor. The description checks are text-based; a role that does not state the experience is kept as **check** for you to read. Always open the official job page and confirm the location, deadline and eligibility before applying.
 
 The company list is deliberately wider than “website-only” employers. It includes portal-first employers and companies that also cross-post some vacancies to LinkedIn, because individual roles may appear earlier—or only—on the official career portal. Inclusion means the company has a Mumbai/Pune hiring channel or relevant presence; it does not mean every vacancy is based in those cities.
 

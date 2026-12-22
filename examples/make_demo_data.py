@@ -5,10 +5,13 @@
     OUTREACH_DIR=demo_data python outreach_studio.py          (macOS / Linux)
     $env:OUTREACH_DIR="demo_data"; python outreach_studio.py  (Windows PowerShell)
 
-Everything here is fictional (example.com addresses). Sending is impossible in demo
-mode unless you enter real Gmail credentials, so it is safe to click around.
+Everything here is fictional (.example addresses). It fills every tab: Today, Inbox
+(with replies and check-in reminders), Jobs, LinkedIn, Referrals, Outbox, Follow-ups and
+Sent log. Nothing can be sent unless you enter real Gmail credentials, so it is safe to
+click around.
 """
 import json
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -98,4 +101,103 @@ for name, email, role, job, co in contacts:
         "address_note": "Email verified (demo data).", "attach_resume": None, "added_at": now.isoformat(timespec="seconds"),
     })
 (target / "contacts_store.json").write_text(json.dumps({"schema_version": 1, "contacts": store}, indent=2))
+
+# ---------------------------------------------------------------- inbox: a local copy of the conversations
+ME = settings["sender_email"]
+db = sqlite3.connect(target / "mail_cache.db")
+db.executescript("""
+CREATE TABLE IF NOT EXISTS msgs(gmid TEXT PRIMARY KEY, thrid TEXT, contact TEXT, mine INTEGER, kind TEXT, from_name TEXT,
+  from_addr TEXT, subject TEXT, ts REAL, body TEXT, unread INTEGER DEFAULT 0, headers TEXT);
+CREATE INDEX IF NOT EXISTS i_contact ON msgs(contact, ts);
+CREATE TABLE IF NOT EXISTS threads(thrid TEXT, contact TEXT, PRIMARY KEY(thrid, contact));
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS handled(contact TEXT PRIMARY KEY, ts REAL);
+CREATE TABLE IF NOT EXISTS remind(contact TEXT PRIMARY KEY, due TEXT, why TEXT, set_ts REAL, stop INTEGER);
+DELETE FROM msgs; DELETE FROM threads;
+""")
+n = 0
+
+
+def msg(contact, mine, kind, body, when, unread=0):
+    global n
+    n += 1
+    e = sent[contact]
+    name = "Alex Doe" if mine else e["name"]
+    db.execute("INSERT INTO msgs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+               (f"demo{n}", f"thr-{contact}", contact, int(mine), kind, name, ME if mine else contact,
+                ("Re: " if n > 1 else "") + e["subject"], when.timestamp(), body, unread, json.dumps({
+                    "date": when.strftime("%a, %d %b %Y %H:%M:%S %z"), "subject": e["subject"], "message_id": f"<demo{n}@mail.gmail.com>",
+                    "in_reply_to": "", "references": "", "from": [ME if mine else contact], "reply_to": [],
+                    "to": [contact if mine else ME], "cc": [], "attachments": []})))
+    db.execute("INSERT OR IGNORE INTO threads VALUES(?,?)", (f"thr-{contact}", contact))
+
+
+for c, e in sent.items():  # every first email you sent
+    msg(c, True, "SENT", "Hi,\n\nI am writing about the Data Analyst opening...", datetime.fromisoformat(e["sent_at"]))
+msg("priya@northwind.example", False, "REFERRAL",
+    "Hi Alex, thanks for reaching out. Happy to refer you internally. Could you send me the job ID you are applying for?", now - timedelta(hours=3), 1)
+msg("sana@acme-corp.example", False, "RESUME_REQUEST",
+    "Hi Alex, I have shared your resume with the hiring manager and will update you by next week.", workdays_ago(3))
+msg("sana@acme-corp.example", True, "SENT", "Thank you so much, Sana! Looking forward to hearing from you.", workdays_ago(3) + timedelta(hours=1))
+msg("karan@contoso-labs.example", False, "WAIT",
+    "Hi Alex, I am on leave till the 5th, will check with the team once I am back.", workdays_ago(2))
+msg("karan@contoso-labs.example", True, "SENT", "Sure, thank you Karan. Enjoy your break!", workdays_ago(2) + timedelta(hours=2))
+msg("dev@acme-corp.example", False, "INTERVIEW",
+    "Hi Alex, your profile looks interesting. Are you free for a 20 minute call on Thursday?", now - timedelta(hours=20), 1)
+msg("isha@globex.example", False, "AUTO_REPLY",
+    "I am out of office until Monday with limited access to email.", workdays_ago(5))
+msg("omar@initech.example", False, "BOUNCE", "Address not found: the email account does not exist.", workdays_ago(10))
+msg("tara@initech.example", False, "NO_OPENING",
+    "Hi Alex, thank you for writing. We do not have entry-level openings right now.", workdays_ago(4))
+db.commit()
+db.close()
+for c in ("dev@acme-corp.example", "karan@contoso-labs.example", "tara@initech.example"):  # what the inbox watcher records
+    sent[c].update(replied=True, replied_at=now.isoformat(timespec="seconds"))
+sent["isha@globex.example"]["back_on"] = (now + timedelta(days=(7 - now.weekday()) % 7 or 7)).date().isoformat()
+(target / "sent_log.json").write_text(json.dumps({"schema_version": 2, "timezone": "Asia/Kolkata", "sent_emails": sent}, indent=2))
+
+# ---------------------------------------------------------------- LinkedIn list
+LI = [  # name, company, position, stage, extra
+    ("Ananya Gupta", "Hooli", "Talent Partner", "to_invite", {"connection_note": "Hi Ananya, I'd appreciate connecting regarding Hooli's Associate Data Analyst opening in Pune."}),
+    ("Rohit Kulkarni", "Stark Industries", "Senior Recruiter", "invited", {}),
+    ("Fatima Sheikh", "Wayne Enterprises", "Talent Acquisition", "accepted", {}),
+    ("Nikhil Bose", "Globex", "Analytics Manager", "messaged", {"followups": 1}),
+    ("Kavya Reddy", "Northwind", "Data Team Lead", "replied", {"li_quote": "Sure, send me your resume and the role you are looking at."}),
+    ("Arjun Pillai", "Contoso Labs", "Recruiter", "on_hold", {"note": "On leave till the 5th, check in after."}),
+    ("Simran Gill", "Umbrella", "HR Manager", "closed", {}),
+]
+day = now.date()
+people = []
+for i, (name, co, pos, stage, extra) in enumerate(LI):
+    p = {"name": name, "company": co, "position": pos, "url": f"https://www.linkedin.com/in/{name.lower().replace(' ', '-')}-demo",
+         "email": "", "role": "Data Analyst", "job_location": "Pune" if i % 2 else "Mumbai", "channel": "LinkedIn", "stage": stage,
+         "followups": 0, "next_date": (day if stage in ("accepted", "replied") else day + timedelta(days=i)).isoformat(),
+         "note": "", "connection_note": "", "referral": "", "li_kind": "", "li_quote": "", "li_last": "", "strength": 0,
+         "their_text": "", "their_on": "", "job_ref": "", "history": [{"on": (day - timedelta(days=5 - i % 5)).isoformat(), "what": "added"}]}
+    p.update(extra)
+    people.append(p)
+people[4]["referral"] = "offered"
+(target / "people.json").write_text(json.dumps({"schema_version": 1, "meta": {}, "excluded": [], "people": people,
+                                                  "network": {}}, indent=2))
+
+# ---------------------------------------------------------------- jobs found on career pages
+JOBS = [
+    ("Northwind", "Data Analyst", "Mumbai", "match", ["Experience: 0-2 years", "Skills: SQL, Power BI, Excel", "Full time"]),
+    ("Hooli", "Associate Data Analyst", "Pune", "match", ["Experience: freshers welcome", "Skills: Python, SQL, Tableau"]),
+    ("Globex", "MIS Executive", "Mumbai", "match", ["Experience: up to 1 year", "Skills: Excel, MIS, Reporting"]),
+    ("Stark Industries", "Business Analyst", "Pune", "check", ["Experience not stated", "Skills: SQL, Dashboards"]),
+    ("Contoso Labs", "Reporting Analyst", "Mumbai", "check", ["Short description, read the posting"]),
+]
+jobs = {}
+for i, (co, title, city, verdict, reasons) in enumerate(JOBS):
+    seen = (day - timedelta(days=i)).isoformat()
+    jobs[f"demo-job-{i}"] = {"company": co, "title": title, "location": f"{city}, India",
+                             "url": f"https://careers.{co.lower().replace(' ', '-')}.example/jobs/{1000 + i}",
+                             "text": "", "posted": (day - timedelta(days=2 + i)).isoformat(), "first_seen": seen, "last_seen": day.isoformat(),
+                             "reasons": reasons, "verdict": verdict, "status": "new" if verdict == "match" else "check", "gone": False}
+jobs["demo-job-9"] = dict(jobs["demo-job-0"], company="Initech", title="Junior Data Analyst", status="applied",
+                          url="https://careers.initech.example/jobs/1009")
+(target / "jobs_store.json").write_text(json.dumps({"meta": {"last_check": now.isoformat(timespec="seconds")}, "jobs": jobs}, indent=2))
+(target / "excluded_people.txt").write_text("# One per line: Name - Company\nSam Example - Initech\n")
+
 print(f"Demo data written to {target.resolve()}\nRun:  OUTREACH_DIR={target} python outreach_studio.py")

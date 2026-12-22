@@ -438,7 +438,7 @@ def assess(job: Job, text: str, extra: dict, filters: dict) -> tuple[str, list[s
             re.search(rf"(?<!navi ){re.escape(x)}", where) for x in filters["locations"]):
         return "reject", ["excluded location"]
     if not any(x in where for x in filters["locations"]) and not any(x in text.lower()[:3000] for x in filters["locations"]):
-        return "reject", ["not in Mumbai or Pune"]
+        return "reject", ["not in your cities"]
     posted = extra.get("posted") or job.posted
     if posted:
         try:

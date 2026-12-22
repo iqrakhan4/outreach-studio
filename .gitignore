@@ -33,8 +33,8 @@ mail_cache.db
 mail_cache.db-*
 people.json
 jobs_store.json
-excluded_people.txt
-linkedin_notes.txt
+/excluded_people.txt
+/linkedin_notes.txt
 python_cmd.txt
 setup_check.txt
 start_error.txt

@@ -611,7 +611,7 @@ class SmartTabs:
         ttk.Entry(top, textvariable=self.j_search, width=20).pack(side="left", padx=4)
         self.j_info = ttk.Label(top, text="", style="Muted.TLabel")
         self.j_info.pack(side="right")
-        ttk.Label(c, text="New = the job description was read and fits: Mumbai or Pune, full time, asks for at most 1 year, uses your skills. "
+        ttk.Label(c, text="New = the job description was read and fits: your cities, full time, asks for at most 1 year, uses your skills. "
                           "Needs a look = a real posting that does not say the experience or barely has a description.",
                   style="Muted.TLabel", wraplength=1200).pack(anchor="w", pady=(0, 4))
         self._bar(c, [("Open job page", self.job_open, "Accent.TButton"),
